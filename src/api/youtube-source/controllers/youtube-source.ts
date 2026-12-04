@@ -32,24 +32,46 @@ export default factories.createCoreController('api::youtube-source.youtube-sourc
     }
   },
 
+  async collapseDuplicates(ctx) {
+    const maxDeletes = Math.min(25_000, Math.max(100, Number(ctx.request.body?.maxDeletes) || 5000))
+    try {
+      const result = await strapi
+        .service('api::youtube-source.youtube-sync')
+        .collapseAllDuplicateEpisodes({ maxDeletes })
+      ctx.body = { data: result }
+    } catch (error) {
+      strapi.log.error(
+        `Duplicate episode collapse failed: ${error instanceof Error ? error.message : 'unknown'}`,
+      )
+      return ctx.internalServerError('Duplicate episode repair failed')
+    }
+  },
+
   async syncAll(ctx) {
+    const started = Date.now()
     try {
       const results = await strapi.service('api::youtube-source.youtube-sync').syncAllEnabledSources({
         reason: 'manual',
       })
       const failed = results.filter((row: { error?: boolean }) => row.error).length
       const synced = results.length - failed
+      strapi.log.info(
+        `YouTube sync-all finished in ${Date.now() - started}ms: synced=${synced} failed=${failed} total=${results.length}`,
+      )
       ctx.body = {
         data: {
           synced,
           failed,
           total: results.length,
           results,
+          durationMs: Date.now() - started,
         },
       }
     } catch (error) {
       strapi.log.error(
-        `Manual YouTube sync-all failed: ${error instanceof Error ? error.message : 'unknown'}`,
+        `Manual YouTube sync-all failed after ${Date.now() - started}ms: ${
+          error instanceof Error ? error.message : 'unknown'
+        }`,
       )
       return ctx.internalServerError('Synchronization failed')
     }
