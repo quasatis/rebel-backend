@@ -457,9 +457,10 @@ async function isShowLiveOnSite(strapi: any, showDocumentId: string): Promise<bo
 async function publishDraftEpisodesForShow(
   strapi: any,
   showDocumentId: string,
-  options?: { max?: number },
+  options?: { max?: number; dryRun?: boolean; requireLiveShow?: boolean },
 ): Promise<number> {
-  if (!(await isShowLiveOnSite(strapi, showDocumentId))) return 0
+  const requireLiveShow = options?.requireLiveShow !== false
+  if (requireLiveShow && !(await isShowLiveOnSite(strapi, showDocumentId))) return 0
   const budget = Math.max(0, Math.min(options?.max ?? 500, 10_000))
   let published = 0
   while (published < budget) {
@@ -475,6 +476,10 @@ async function publishDraftEpisodesForShow(
     if (!drafts?.length) break
     for (const episode of drafts) {
       if (!episode?.documentId) continue
+      if (options?.dryRun) {
+        published += 1
+        continue
+      }
       try {
         await strapi.documents('api::show-episode.show-episode').publish({
           documentId: episode.documentId,
@@ -1609,30 +1614,83 @@ export default ({ strapi }) => ({
     return { removed, showsTouched: perShow.length, perShow }
   },
 
-  async publishDraftEpisodesForAllLiveShows(options?: { maxPublish?: number }) {
-    const budget = Math.max(50, Math.min(options?.maxPublish ?? 5000, 25_000))
-    const shows = await strapi.documents('api::show.show').findMany({
-      status: 'published',
-      limit: 200,
-    })
+  /**
+   * Publish draft episodes for every show that is live on the public site.
+   * Paginates through all published shows (not capped at 200). Re-invoke until
+   * `published` is 0 when catalogues are larger than `maxPublish`.
+   */
+  async publishAllDraftEpisodes(options?: {
+    maxPublish?: number
+    dryRun?: boolean
+    requireLiveShow?: boolean
+  }) {
+    const budget = Math.max(
+      1,
+      Math.min(
+        options?.maxPublish ?? 25_000,
+        500_000,
+      ),
+    )
+    const requireLiveShow = options?.requireLiveShow !== false
+    const dryRun = Boolean(options?.dryRun)
     let published = 0
     const perShow: Array<{ showDocumentId: string; published: number }> = []
-    for (const show of shows || []) {
-      if (!show?.documentId || published >= budget) break
-      const count = await publishDraftEpisodesForShow(strapi, show.documentId, {
-        max: budget - published,
+    const showPageSize = 50
+    let start = 0
+
+    while (published < budget) {
+      const shows = await strapi.documents('api::show.show').findMany({
+        status: 'published',
+        limit: showPageSize,
+        start,
       })
-      if (count > 0) {
-        perShow.push({ showDocumentId: show.documentId, published: count })
-        published += count
+      if (!shows?.length) break
+
+      for (const show of shows) {
+        if (!show?.documentId || published >= budget) break
+        let showTotal = 0
+        while (published < budget) {
+          const chunk = Math.min(50, budget - published)
+          const count = await publishDraftEpisodesForShow(strapi, show.documentId, {
+            max: chunk,
+            dryRun,
+            requireLiveShow,
+          })
+          if (count <= 0) break
+          showTotal += count
+          published += count
+          if (count < chunk) break
+        }
+        if (showTotal > 0) {
+          perShow.push({ showDocumentId: show.documentId, published: showTotal })
+        }
       }
+
+      if (shows.length < showPageSize) break
+      start += showPageSize
     }
-    debugSyncLog('H7', 'youtube-sync.ts:publishDraftEpisodesForAllLiveShows', 'Publish run finished', {
+
+    debugSyncLog('H7', 'youtube-sync.ts:publishAllDraftEpisodes', 'Publish run finished', {
       published,
       showsTouched: perShow.length,
       budget,
+      dryRun,
+      requireLiveShow,
     })
-    return { published, showsTouched: perShow.length, perShow }
+    return {
+      published,
+      showsTouched: perShow.length,
+      perShow,
+      truncated: published >= budget,
+      dryRun,
+    }
+  },
+
+  async publishDraftEpisodesForAllLiveShows(options?: { maxPublish?: number }) {
+    return this.publishAllDraftEpisodes({
+      maxPublish: options?.maxPublish,
+      requireLiveShow: true,
+    })
   },
 
   async syncAllEnabledSources(options?: { reason?: SyncReason }) {
