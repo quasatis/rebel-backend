@@ -10,6 +10,7 @@
     "develop": "strapi develop",
     "start": "strapi start",
     "strapi": "strapi",
+    "publish-all-episodes": "node scripts/publish-all-draft-episodes.mjs",
     "upgrade": "npx @strapi/upgrade latest"
   },
   "dependencies": {

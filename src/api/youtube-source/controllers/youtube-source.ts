@@ -33,11 +33,15 @@ export default factories.createCoreController('api::youtube-source.youtube-sourc
   },
 
   async publishLiveEpisodes(ctx) {
-    const maxPublish = Math.min(25_000, Math.max(50, Number(ctx.request.body?.maxPublish) || 5000))
+    const maxPublish = Math.min(
+      500_000,
+      Math.max(50, Number(ctx.request.body?.maxPublish) || 25_000),
+    )
+    const dryRun = Boolean(ctx.request.body?.dryRun)
     try {
       const result = await strapi
         .service('api::youtube-source.youtube-sync')
-        .publishDraftEpisodesForAllLiveShows({ maxPublish })
+        .publishAllDraftEpisodes({ maxPublish, dryRun, requireLiveShow: true })
       ctx.body = { data: result }
     } catch (error) {
       strapi.log.error(
