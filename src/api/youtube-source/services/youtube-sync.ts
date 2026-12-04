@@ -445,6 +445,62 @@ async function collapseDuplicateEpisodes(
   return removed
 }
 
+async function isShowLiveOnSite(strapi: any, showDocumentId: string): Promise<boolean> {
+  const published = await strapi.db.query('api::show.show').findOne({
+    where: { documentId: showDocumentId, publishedAt: { $notNull: true } },
+    select: ['id'],
+  })
+  return Boolean(published)
+}
+
+/** Draft episodes are visible in the backoffice but invisible on the public API. */
+async function publishDraftEpisodesForShow(
+  strapi: any,
+  showDocumentId: string,
+  options?: { max?: number },
+): Promise<number> {
+  if (!(await isShowLiveOnSite(strapi, showDocumentId))) return 0
+  const budget = Math.max(0, Math.min(options?.max ?? 500, 10_000))
+  let published = 0
+  while (published < budget) {
+    const take = Math.min(50, budget - published)
+    const drafts = await strapi.documents('api::show-episode.show-episode').findMany({
+      filters: {
+        show: { documentId: showDocumentId },
+        isActive: { $ne: false },
+      },
+      status: 'draft',
+      limit: take,
+    })
+    if (!drafts?.length) break
+    for (const episode of drafts) {
+      if (!episode?.documentId) continue
+      try {
+        await strapi.documents('api::show-episode.show-episode').publish({
+          documentId: episode.documentId,
+        })
+        published += 1
+      } catch (error) {
+        strapi.log.warn(
+          `Could not publish episode ${episode.documentId} for show ${showDocumentId}: ${
+            error instanceof Error ? error.message : 'unknown'
+          }`,
+        )
+      }
+    }
+    if (drafts.length < take) break
+  }
+  if (published > 0) {
+    strapi.log.info(`Published ${published} draft episode(s) for show ${showDocumentId}`)
+  }
+  debugSyncLog('H7', 'youtube-sync.ts:publishDraftEpisodesForShow', 'Draft episodes published', {
+    showDocumentId,
+    published,
+    budget,
+  })
+  return published
+}
+
 async function findEpisodeForVideo(
   strapi: any,
   showDocumentId: string,
@@ -637,6 +693,16 @@ async function ensureEpisodesForSyncedVideos(
     } catch (error) {
       strapi.log.error(
         `Episode numbering failed for show ${show.documentId}: ${
+          error instanceof Error ? error.message : 'unknown'
+        }`,
+      )
+    }
+
+    try {
+      await publishDraftEpisodesForShow(strapi, show.documentId, { max: 300 })
+    } catch (error) {
+      strapi.log.error(
+        `Publishing draft episodes failed for show ${show.documentId}: ${
           error instanceof Error ? error.message : 'unknown'
         }`,
       )
@@ -1038,6 +1104,16 @@ export default ({ strapi }) => ({
       } catch (error) {
         strapi.log.error(
           `Episode numbering failed for show ${show.documentId}: ${
+            error instanceof Error ? error.message : 'unknown'
+          }`,
+        )
+      }
+
+      try {
+        await publishDraftEpisodesForShow(strapi, show.documentId, { max: 300 })
+      } catch (error) {
+        strapi.log.error(
+          `Publishing draft episodes failed for show ${show.documentId}: ${
             error instanceof Error ? error.message : 'unknown'
           }`,
         )
@@ -1531,6 +1607,32 @@ export default ({ strapi }) => ({
       budget,
     })
     return { removed, showsTouched: perShow.length, perShow }
+  },
+
+  async publishDraftEpisodesForAllLiveShows(options?: { maxPublish?: number }) {
+    const budget = Math.max(50, Math.min(options?.maxPublish ?? 5000, 25_000))
+    const shows = await strapi.documents('api::show.show').findMany({
+      status: 'published',
+      limit: 200,
+    })
+    let published = 0
+    const perShow: Array<{ showDocumentId: string; published: number }> = []
+    for (const show of shows || []) {
+      if (!show?.documentId || published >= budget) break
+      const count = await publishDraftEpisodesForShow(strapi, show.documentId, {
+        max: budget - published,
+      })
+      if (count > 0) {
+        perShow.push({ showDocumentId: show.documentId, published: count })
+        published += count
+      }
+    }
+    debugSyncLog('H7', 'youtube-sync.ts:publishDraftEpisodesForAllLiveShows', 'Publish run finished', {
+      published,
+      showsTouched: perShow.length,
+      budget,
+    })
+    return { published, showsTouched: perShow.length, perShow }
   },
 
   async syncAllEnabledSources(options?: { reason?: SyncReason }) {

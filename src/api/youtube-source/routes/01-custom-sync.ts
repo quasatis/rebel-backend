@@ -25,6 +25,15 @@ export default {
     },
     {
       method: 'POST',
+      path: '/youtube-sources/publish-live-episodes',
+      handler: 'youtube-source.publishLiveEpisodes',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
+      method: 'POST',
       path: '/youtube-sources/:documentId/sync',
       handler: 'youtube-source.sync',
       config: {

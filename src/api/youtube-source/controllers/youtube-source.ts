@@ -32,6 +32,21 @@ export default factories.createCoreController('api::youtube-source.youtube-sourc
     }
   },
 
+  async publishLiveEpisodes(ctx) {
+    const maxPublish = Math.min(25_000, Math.max(50, Number(ctx.request.body?.maxPublish) || 5000))
+    try {
+      const result = await strapi
+        .service('api::youtube-source.youtube-sync')
+        .publishDraftEpisodesForAllLiveShows({ maxPublish })
+      ctx.body = { data: result }
+    } catch (error) {
+      strapi.log.error(
+        `Publish live episodes failed: ${error instanceof Error ? error.message : 'unknown'}`,
+      )
+      return ctx.internalServerError('Episode publish failed')
+    }
+  },
+
   async collapseDuplicates(ctx) {
     const maxDeletes = Math.min(25_000, Math.max(100, Number(ctx.request.body?.maxDeletes) || 5000))
     try {
