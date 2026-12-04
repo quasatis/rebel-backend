@@ -16,6 +16,15 @@ export default {
     },
     {
       method: 'POST',
+      path: '/youtube-sources/collapse-duplicate-episodes',
+      handler: 'youtube-source.collapseDuplicates',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
+      method: 'POST',
       path: '/youtube-sources/:documentId/sync',
       handler: 'youtube-source.sync',
       config: {
