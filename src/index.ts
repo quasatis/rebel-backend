@@ -94,7 +94,15 @@ async function setPublicPermissions(strapi: Core.Strapi) {
     }
   }
 
-  for (const action of ['create', 'update', 'delete', 'sync', 'syncAll', 'collapseDuplicates']) {
+  for (const action of [
+    'create',
+    'update',
+    'delete',
+    'sync',
+    'syncAll',
+    'collapseDuplicates',
+    'publishLiveEpisodes',
+  ]) {
     await revokePermission(strapi, publicRole.id, `api::youtube-source.youtube-source.${action}`)
   }
 
@@ -160,6 +168,11 @@ async function setRoleContentPermissions(
       strapi,
       roleId,
       'api::youtube-source.youtube-source.collapseDuplicates',
+    )
+    await ensurePermission(
+      strapi,
+      roleId,
+      'api::youtube-source.youtube-source.publishLiveEpisodes',
     )
     await ensurePermission(strapi, roleId, 'api::show.show.sync')
     await ensurePermission(
