@@ -11,9 +11,28 @@ import {
   isYoutubeQuotaCircuitOpen,
   isYoutubeQuotaExceededError,
 } from '../../../utils/youtube-quota'
+import { appendFileSync } from 'node:fs'
 import { isExcludedYoutubeVideoTitle, type YoutubeListItem } from './youtube'
 
 type SyncReason = 'schedule' | 'manual'
+
+function debugSyncLog(
+  hypothesisId: string,
+  location: string,
+  message: string,
+  data: Record<string, unknown>,
+) {
+  // #region agent log
+  try {
+    appendFileSync(
+      'C:/rebelafrique/debug-6d3ffd.log',
+      `${JSON.stringify({ sessionId: '6d3ffd', hypothesisId, location, message, data, timestamp: Date.now(), runId: 'post-fix' })}\n`,
+    )
+  } catch {
+    // Local debug session only.
+  }
+  // #endregion
+}
 
 function formatSyncFailure(error: unknown): string {
   if (isYoutubeQuotaExceededError(error)) return YOUTUBE_QUOTA_USER_MESSAGE
@@ -260,7 +279,16 @@ async function loadSyncedVideosForSource(
   return videos
 }
 
-async function linkedMediaKeysForShow(strapi: any, showDocumentId: string) {
+type EpisodeRef = {
+  id: number
+  documentId: string
+  mediaId: number | null
+  externalId: string
+}
+
+type EpisodeHit = { id: number; documentId: string }
+
+async function listShowEpisodeRefs(strapi: any, showDocumentId: string): Promise<EpisodeRef[]> {
   const showRows: Array<{ id?: number }> = await strapi.db.query('api::show.show').findMany({
     where: { documentId: showDocumentId },
     select: ['id'],
@@ -275,22 +303,190 @@ async function linkedMediaKeysForShow(strapi: any, showDocumentId: string) {
     'show',
     showIds,
   )
-  const linked = new Set<string>()
-  if (!episodeIds.length) return linked
-  const existing = await strapi.db.query('api::show-episode.show-episode').findMany({
-    where: { id: { $in: episodeIds } },
-    populate: { mediaSource: true },
-    limit: 5000,
-  })
-  for (const episode of existing || []) {
-    const media = episode?.mediaSource
-    if (typeof media === 'number') linked.add(`id:${media}`)
-    if (media && typeof media === 'object') {
-      if (media.id != null) linked.add(`id:${media.id}`)
-      if (media.externalId) linked.add(`ext:${media.externalId}`)
+  if (!episodeIds.length) return []
+
+  const episodeMeta = strapi.db.metadata.get('api::show-episode.show-episode')
+  const mediaMeta = strapi.db.metadata.get('api::media-source.media-source')
+  const mediaJoin = episodeMeta?.attributes?.mediaSource?.joinTable
+  const knex = strapi.db.connection
+  const refs: EpisodeRef[] = []
+  const chunkSize = 1000
+
+  for (let offset = 0; offset < episodeIds.length; offset += chunkSize) {
+    const chunk = episodeIds.slice(offset, offset + chunkSize)
+    if (
+      episodeMeta?.tableName &&
+      mediaMeta?.tableName &&
+      mediaJoin?.name &&
+      mediaJoin.joinColumn?.name &&
+      mediaJoin.inverseJoinColumn?.name
+    ) {
+      const rows = await knex(`${episodeMeta.tableName} as se`)
+        .leftJoin(
+          `${mediaJoin.name} as ml`,
+          `ml.${mediaJoin.joinColumn.name}`,
+          'se.id',
+        )
+        .leftJoin(
+          `${mediaMeta.tableName} as ms`,
+          'ms.id',
+          `ml.${mediaJoin.inverseJoinColumn.name}`,
+        )
+        .whereIn('se.id', chunk)
+        .select(
+          'se.id as id',
+          'se.document_id as documentId',
+          'ms.id as mediaId',
+          'ms.external_id as externalId',
+        )
+      for (const row of rows || []) {
+        const documentId = String(row.documentId || row.document_id || '').trim()
+        if (!documentId) continue
+        refs.push({
+          id: Number(row.id),
+          documentId,
+          mediaId: row.mediaId == null ? null : Number(row.mediaId),
+          externalId: String(row.externalId || row.external_id || '').trim(),
+        })
+      }
+      continue
+    }
+
+    const existing = await strapi.db.query('api::show-episode.show-episode').findMany({
+      where: { id: { $in: chunk } },
+      select: ['id', 'documentId'],
+      populate: { mediaSource: true },
+      limit: chunk.length,
+    })
+    for (const episode of existing || []) {
+      const media = episode?.mediaSource
+      const mediaObj = media && typeof media === 'object' ? media : null
+      const documentId = String(episode?.documentId || '').trim()
+      if (!documentId) continue
+      refs.push({
+        id: Number(episode.id),
+        documentId,
+        mediaId:
+          typeof media === 'number'
+            ? media
+            : mediaObj?.id != null
+              ? Number(mediaObj.id)
+              : null,
+        externalId: String(mediaObj?.externalId || '').trim(),
+      })
     }
   }
-  return linked
+
+  return refs
+}
+
+/** One episode document per YouTube id. The lowest row id is the original import. */
+function episodeIndexFromRefs(refs: EpisodeRef[]): Map<string, EpisodeHit> {
+  const index = new Map<string, EpisodeHit>()
+  const ordered = [...refs].sort((a, b) => a.id - b.id)
+  for (const ref of ordered) {
+    const hit = { id: ref.id, documentId: ref.documentId }
+    if (ref.mediaId != null && !index.has(`id:${ref.mediaId}`)) {
+      index.set(`id:${ref.mediaId}`, hit)
+    }
+    if (ref.externalId && !index.has(`ext:${ref.externalId}`)) {
+      index.set(`ext:${ref.externalId}`, hit)
+    }
+  }
+  return index
+}
+
+async function deleteEpisodeDocuments(strapi: any, documentIds: string[]): Promise<number> {
+  if (!documentIds.length) return 0
+  const meta = strapi.db.metadata.get('api::show-episode.show-episode')
+  const knex = strapi.db.connection
+  let removed = 0
+  const chunkSize = 200
+
+  for (let offset = 0; offset < documentIds.length; offset += chunkSize) {
+    const chunk = documentIds.slice(offset, offset + chunkSize)
+    const rows = await knex(meta.tableName).whereIn('document_id', chunk).select('id')
+    const ids = (rows || [])
+      .map((row: { id?: number }) => Number(row.id))
+      .filter((id: number) => Number.isInteger(id) && id > 0)
+    if (!ids.length) continue
+
+    for (const attribute of Object.values(meta.attributes || {}) as Array<{
+      joinTable?: { name?: string; joinColumn?: { name?: string } }
+    }>) {
+      const join = attribute?.joinTable
+      if (!join?.name || !join.joinColumn?.name) continue
+      try {
+        await knex(join.name).whereIn(join.joinColumn.name, ids).del()
+      } catch (error) {
+        strapi.log.warn(
+          `Could not clear ${join.name} while collapsing episodes: ${
+            error instanceof Error ? error.message : 'unknown'
+          }`,
+        )
+      }
+    }
+
+    try {
+      await knex('files_related_mph')
+        .whereIn('related_id', ids)
+        .where({ related_type: 'api::show-episode.show-episode' })
+        .del()
+    } catch {
+      // Morph table is not present on every database.
+    }
+
+    removed += Number(await knex(meta.tableName).whereIn('id', ids).del()) || 0
+  }
+
+  return removed
+}
+
+/**
+ * Sync used to treat only the first 5,000 episodes as "already imported".
+ * Every later run created another copy of the same YouTube video.
+ * Keep the oldest document per external id and remove the copies.
+ */
+async function collapseDuplicateEpisodes(strapi: any, showDocumentId: string): Promise<number> {
+  const refs = await listShowEpisodeRefs(strapi, showDocumentId)
+  const keepByExternal = new Map<string, string>()
+  const drop = new Set<string>()
+  const ordered = [...refs].sort((a, b) => a.id - b.id)
+  for (const ref of ordered) {
+    if (!ref.externalId || !ref.documentId) continue
+    const kept = keepByExternal.get(ref.externalId)
+    if (!kept) {
+      keepByExternal.set(ref.externalId, ref.documentId)
+      continue
+    }
+    if (kept !== ref.documentId) drop.add(ref.documentId)
+  }
+  for (const documentId of keepByExternal.values()) drop.delete(documentId)
+  if (!drop.size) {
+    debugSyncLog('H5', 'youtube-sync.ts:collapseDuplicateEpisodes', 'No duplicate episodes', {
+      showDocumentId,
+      scanned: refs.length,
+    })
+    return 0
+  }
+
+  const removed = await deleteEpisodeDocuments(strapi, [...drop])
+  strapi.log.info(
+    `Collapsed ${removed} duplicate episode row(s) on show ${showDocumentId} (${refs.length} scanned, ${keepByExternal.size} videos kept)`,
+  )
+  debugSyncLog('H5', 'youtube-sync.ts:collapseDuplicateEpisodes', 'Collapsed duplicate episodes', {
+    showDocumentId,
+    scanned: refs.length,
+    videosKept: keepByExternal.size,
+    documentsDropped: drop.size,
+    rowsRemoved: removed,
+  })
+  return removed
+}
+
+async function episodeIndexForShow(strapi: any, showDocumentId: string) {
+  const refs = await listShowEpisodeRefs(strapi, showDocumentId)
+  return episodeIndexFromRefs(refs)
 }
 
 function durationOrNull(value: unknown): number | null {
@@ -400,7 +596,16 @@ async function ensureEpisodesForSyncedVideos(
   let episodesNumbered = 0
 
   for (const show of shows) {
-    const linked = await linkedMediaKeysForShow(strapi, show.documentId)
+    try {
+      await collapseDuplicateEpisodes(strapi, show.documentId)
+    } catch (error) {
+      strapi.log.error(
+        `Duplicate episode cleanup failed for show ${show.documentId}: ${
+          error instanceof Error ? error.message : 'unknown'
+        }`,
+      )
+    }
+    const linked = await episodeIndexForShow(strapi, show.documentId)
 
     for (const video of videos) {
       const media = video.mediaSource
@@ -424,8 +629,9 @@ async function ensureEpisodesForSyncedVideos(
           publishedAt: video.publishedAt,
         })
         if (created?.documentId) {
-          linked.add(`id:${mediaId}`)
-          linked.add(`ext:${externalId}`)
+          const hit = { id: 0, documentId: created.documentId }
+          linked.set(`id:${mediaId}`, hit)
+          linked.set(`ext:${externalId}`, hit)
           episodesCreated += 1
         }
       } catch (error) {
@@ -531,6 +737,31 @@ async function assignMissingEpisodeNumbers(
 ): Promise<number> {
   const showDocumentId = show?.documentId
   if (!showDocumentId) return 0
+
+  const showRows: Array<{ id?: number }> = await strapi.db.query('api::show.show').findMany({
+    where: { documentId: showDocumentId },
+    select: ['id'],
+    limit: 10,
+  })
+  const showIds = (showRows || [])
+    .map((row) => row.id)
+    .filter((id): id is number => typeof id === 'number')
+  const episodeIds = await ownerIdsForRelation(
+    strapi,
+    'api::show-episode.show-episode',
+    'show',
+    showIds,
+  )
+  if (episodeIds.length > 4000) {
+    strapi.log.warn(
+      `Skipping episode numbering for show ${showDocumentId}; ${episodeIds.length} rows still look duplicated`,
+    )
+    debugSyncLog('H5', 'youtube-sync.ts:assignMissingEpisodeNumbers', 'Skipped numbering oversized catalogue', {
+      showDocumentId,
+      episodeRows: episodeIds.length,
+    })
+    return 0
+  }
 
   const episodes = await strapi.documents('api::show-episode.show-episode').findMany({
     filters: { show: { documentId: showDocumentId } },
@@ -720,17 +951,29 @@ export default ({ strapi }) => ({
     let episodesNumbered = 0
 
     for (const show of shows) {
+      try {
+        await collapseDuplicateEpisodes(strapi, show.documentId)
+      } catch (error) {
+        strapi.log.error(
+          `Duplicate episode cleanup failed for show ${show.documentId}: ${
+            error instanceof Error ? error.message : 'unknown'
+          }`,
+        )
+      }
+      const linked = await episodeIndexForShow(strapi, show.documentId)
       for (const item of items) {
         try {
-        const existingEpisodes = await strapi.documents('api::show-episode.show-episode').findMany({
-          filters: {
-            show: { documentId: show.documentId },
-            mediaSource: { id: item.mediaSourceId },
-          },
-          status: 'draft',
-          limit: 1,
-        })
-        const existing = existingEpisodes?.[0]
+        const externalId = String(item.youtubeVideoId || '').trim()
+        const existingHit =
+          linked.get(`id:${item.mediaSourceId}`) ||
+          (externalId ? linked.get(`ext:${externalId}`) : undefined)
+        const existing = existingHit?.id
+          ? await strapi.db.query('api::show-episode.show-episode').findOne({
+              where: { id: existingHit.id },
+            })
+          : existingHit
+            ? { documentId: existingHit.documentId }
+            : null
 
         const episodeData = {
           title: clipText(item.title, 100) || 'Episode',
@@ -786,7 +1029,12 @@ export default ({ strapi }) => ({
             mediaSourceId: item.mediaSourceId,
             publishedAt: item.publishedAt,
           })
-          if (created?.documentId) episodesCreated += 1
+          if (created?.documentId) {
+            const hit = { id: 0, documentId: created.documentId }
+            linked.set(`id:${item.mediaSourceId}`, hit)
+            if (externalId) linked.set(`ext:${externalId}`, hit)
+            episodesCreated += 1
+          }
         }
         } catch (error) {
           strapi.log.error(
