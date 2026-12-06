@@ -102,6 +102,7 @@ async function setPublicPermissions(strapi: Core.Strapi) {
     'syncAll',
     'collapseDuplicates',
     'publishLiveEpisodes',
+    'draftEpisodes',
   ]) {
     await revokePermission(strapi, publicRole.id, `api::youtube-source.youtube-source.${action}`)
   }
@@ -131,6 +132,7 @@ async function setPublicPermissions(strapi: Core.Strapi) {
   )
   // Playlist detail may list synced YouTube videos without exposing synced-video find.
   await ensurePermission(strapi, publicRole.id, 'api::playlist.playlist.videos')
+  await ensurePermission(strapi, publicRole.id, 'api::show.show.catalogue')
   await ensurePermission(strapi, publicRole.id, 'api::search.search.search')
   // YouTube live/premiere status for Studio + Shows embeds.
   await ensurePermission(strapi, publicRole.id, 'api::media-source.media-source.liveStatus')
@@ -160,6 +162,7 @@ async function setRoleContentPermissions(
   await ensurePermission(strapi, roleId, 'api::mfa.mfa.me')
   await ensurePermission(strapi, roleId, 'api::mfa.mfa.status')
   await ensurePermission(strapi, roleId, 'api::show.show.episodes')
+  await ensurePermission(strapi, roleId, 'api::youtube-source.youtube-source.draftEpisodes')
 
   if (mode === 'full') {
     await ensurePermission(strapi, roleId, 'api::youtube-source.youtube-source.sync')
