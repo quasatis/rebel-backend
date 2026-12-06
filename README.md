@@ -95,6 +95,43 @@ npm install
 npm run develop
 ```
 
+## Mirror production content (Docker)
+
+Production media is on **Cloudinary** — use a **content-only** transfer (skip disk `files` / `public/uploads`).
+
+**Do not** run `strapi transfer` inside an already-running Strapi shell (`/opt/app` with the server up). That leaves hourly **YouTube sync** cron and the transfer fighting for MySQL row locks (`Lock wait timeout exceeded` on `show_episodes`).
+
+1. In `.env`: set production `CLOUDINARY_*`, `SEED_DEMO_CONTENT=false`.
+2. MySQL up: `docker compose -f docker-compose.yml up -d mysql`
+3. Pull content (stops Strapi, runs transfer with `CRON_ENABLED=false`, restarts Strapi):
+
+```powershell
+# Windows — from rebel-backend/
+$env:STRAPI_TRANSFER_TOKEN = '<production transfer token>'
+.\scripts\pull-production-content.ps1
+```
+
+```bash
+# Linux / macOS / Git Bash
+STRAPI_TRANSFER_TOKEN='...' ./scripts/pull-production-content.sh
+```
+
+Manual equivalent from the **host** (not inside the container):
+
+```bash
+docker compose -f docker-compose.yml stop strapi
+docker compose -f docker-compose.yml run --rm --no-deps -e CRON_ENABLED=false strapi \
+  npm run strapi transfer -- \
+  --from https://rebel-backend-production.up.railway.app/admin \
+  --from-token "$STRAPI_TRANSFER_TOKEN" \
+  --only content --force
+docker compose -f docker-compose.yml up -d strapi
+```
+
+Create the token in **production** Strapi Admin → Settings → **Transfer Tokens**. Revoke tokens after use if they were exposed.
+
+If a previous transfer left a bad local DB, reset volumes and retry: `docker compose -f docker-compose.yml down -v` (destroys local MySQL + uploads).
+
 ## Content types (21)
 
 | API | Kind | Draft/Publish |

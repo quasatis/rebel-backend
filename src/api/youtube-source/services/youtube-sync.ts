@@ -11,28 +11,9 @@ import {
   isYoutubeQuotaCircuitOpen,
   isYoutubeQuotaExceededError,
 } from '../../../utils/youtube-quota'
-import { appendFileSync } from 'node:fs'
 import { isExcludedYoutubeVideoTitle, type YoutubeListItem } from './youtube'
 
 type SyncReason = 'schedule' | 'manual'
-
-function debugSyncLog(
-  hypothesisId: string,
-  location: string,
-  message: string,
-  data: Record<string, unknown>,
-) {
-  // #region agent log
-  try {
-    appendFileSync(
-      'C:/rebelafrique/debug-6d3ffd.log',
-      `${JSON.stringify({ sessionId: '6d3ffd', hypothesisId, location, message, data, timestamp: Date.now(), runId: 'post-fix' })}\n`,
-    )
-  } catch {
-    // Local debug session only.
-  }
-  // #endregion
-}
 
 function formatSyncFailure(error: unknown): string {
   if (isYoutubeQuotaExceededError(error)) return YOUTUBE_QUOTA_USER_MESSAGE
@@ -282,6 +263,14 @@ async function loadSyncedVideosForSource(
 const DUPLICATE_DELETE_BATCH = 400
 const MAX_COLLAPSE_DELETES_PER_SYNC = 1200
 
+type DraftEpisodePreview = {
+  documentId: string
+  title: string
+  episodeNumber: number | null
+  showDocumentId: string | null
+  showTitle: string | null
+}
+
 type EpisodeSqlTables = {
   episodes: string
   shows: string
@@ -371,6 +360,9 @@ async function idsOfDuplicateEpisodeRows(
   if (!t) return []
   const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)))
   const knex = strapi.db.connection
+  // Only collapse *different documents* that share a YouTube external_id.
+  // Draft + published rows of the same documentId also share media links; treating
+  // those as duplicates deleted the published row and made episodes look draft again.
   const sql = `
     SELECT e.id AS id
     FROM \`${t.episodes}\` e
@@ -379,17 +371,26 @@ async function idsOfDuplicateEpisodeRows(
     INNER JOIN \`${t.mediaLinkTable}\` ml ON ml.\`${t.mediaEpisodeCol}\` = e.id
     INNER JOIN \`${t.media}\` m ON m.id = ml.\`${t.mediaCol}\`
     INNER JOIN (
-      SELECT MIN(e2.id) AS keep_id, m2.external_id AS ext
-      FROM \`${t.episodes}\` e2
-      INNER JOIN \`${t.showLinkTable}\` sl2 ON sl2.\`${t.showEpisodeCol}\` = e2.id
-      INNER JOIN \`${t.shows}\` sh2 ON sh2.id = sl2.\`${t.showCol}\`
-      INNER JOIN \`${t.mediaLinkTable}\` ml2 ON ml2.\`${t.mediaEpisodeCol}\` = e2.id
-      INNER JOIN \`${t.media}\` m2 ON m2.id = ml2.\`${t.mediaCol}\`
-      WHERE sh2.document_id = ?
-        AND m2.external_id IS NOT NULL AND m2.external_id != ''
-      GROUP BY m2.external_id
+      SELECT
+        per_doc.ext AS ext,
+        SUBSTRING_INDEX(GROUP_CONCAT(per_doc.document_id ORDER BY per_doc.min_id ASC), ',', 1) AS keep_doc
+      FROM (
+        SELECT
+          m2.external_id AS ext,
+          e2.document_id AS document_id,
+          MIN(e2.id) AS min_id
+        FROM \`${t.episodes}\` e2
+        INNER JOIN \`${t.showLinkTable}\` sl2 ON sl2.\`${t.showEpisodeCol}\` = e2.id
+        INNER JOIN \`${t.shows}\` sh2 ON sh2.id = sl2.\`${t.showCol}\`
+        INNER JOIN \`${t.mediaLinkTable}\` ml2 ON ml2.\`${t.mediaEpisodeCol}\` = e2.id
+        INNER JOIN \`${t.media}\` m2 ON m2.id = ml2.\`${t.mediaCol}\`
+        WHERE sh2.document_id = ?
+          AND m2.external_id IS NOT NULL AND m2.external_id != ''
+        GROUP BY m2.external_id, e2.document_id
+      ) per_doc
+      GROUP BY per_doc.ext
       HAVING COUNT(*) > 1
-    ) keeper ON m.external_id = keeper.ext AND e.id <> keeper.keep_id
+    ) keeper ON m.external_id = keeper.ext AND e.document_id <> keeper.keep_doc
     WHERE sh.document_id = ?
     ORDER BY e.id ASC
     LIMIT ${safeLimit}
@@ -426,6 +427,20 @@ async function collapseDuplicateEpisodes(
       Math.min(DUPLICATE_DELETE_BATCH, budget - removed),
     )
     if (!ids.length) break
+    // #region agent log
+    try {
+      const sample = await strapi.db.query('api::show-episode.show-episode').findMany({
+        where: { id: { $in: ids.slice(0, 20) } },
+        select: ['id', 'documentId', 'publishedAt'],
+      })
+      const publishedDoomed = (sample || []).filter((row: { publishedAt?: string | null }) =>
+        Boolean(row.publishedAt),
+      ).length
+      fetch('http://127.0.0.1:7942/ingest/62e9c20b-80f7-427e-9c94-2f7fa55442a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'de98c3'},body:JSON.stringify({sessionId:'de98c3',runId:'post-fix',hypothesisId:'R1',location:'youtube-sync.ts:collapseDuplicateEpisodes',message:'collapse batch about to delete',data:{showDocumentId,batchSize:ids.length,sampleCount:(sample||[]).length,publishedDoomed,sample:(sample||[]).slice(0,8).map((r: {id?:number;documentId?:string;publishedAt?:string|null})=>({id:r.id,documentId:r.documentId,hasPublishedAt:Boolean(r.publishedAt)}))},timestamp:Date.now()})}).catch(()=>{});
+    } catch {
+      /* ignore probe errors */
+    }
+    // #endregion
     const count = await deleteEpisodeRowsByIds(strapi, ids)
     removed += count
     batches += 1
@@ -436,12 +451,6 @@ async function collapseDuplicateEpisodes(
       `Collapsed ${removed} duplicate episode row(s) on show ${showDocumentId}`,
     )
   }
-  debugSyncLog('H5', 'youtube-sync.ts:collapseDuplicateEpisodes', 'Batch collapse finished', {
-    showDocumentId,
-    rowsRemoved: removed,
-    batches,
-    budget,
-  })
   return removed
 }
 
@@ -454,55 +463,191 @@ async function isShowLiveOnSite(strapi: any, showDocumentId: string): Promise<bo
 }
 
 /** Draft episodes are visible in the backoffice but invisible on the public API. */
+/**
+ * True draft episode documentIds for a show: no published version exists.
+ * Avoids documents API `status:'draft'` which also returns draft branches of
+ * already-published episodes and can stall publish on the first page.
+ */
+async function listTrueDraftEpisodeIdsForShow(
+  strapi: any,
+  showDocumentId: string,
+  limit: number,
+): Promise<string[]> {
+  const episodeMeta = strapi.db.metadata.get('api::show-episode.show-episode') as {
+    tableName?: string
+    attributes?: Record<string, { columnName?: string }>
+  }
+  const showMeta = strapi.db.metadata.get('api::show.show') as {
+    tableName?: string
+    attributes?: Record<string, { columnName?: string }>
+  }
+  const tables = episodeSqlTables(strapi)
+  const quote = (value: string | undefined, label: string) => {
+    if (!value || !/^[A-Za-z0-9_]+$/.test(value)) {
+      throw new Error(`Missing SQL identifier for ${label}`)
+    }
+    return `\`${value}\``
+  }
+  const col = (
+    meta: { attributes?: Record<string, { columnName?: string }> } | undefined,
+    attribute: string,
+  ) => quote(meta?.attributes?.[attribute]?.columnName, attribute)
+  if (!episodeMeta?.tableName || !showMeta?.tableName || !tables) return []
+
+  const safeLimit = Math.max(1, Math.min(10_000, Math.floor(limit) || 1))
+  const episodes = quote(episodeMeta.tableName, 'episodes')
+  const shows = quote(showMeta.tableName, 'shows')
+  const link = quote(tables.showLinkTable, 'show link')
+  const episodeId = col(episodeMeta, 'id')
+  const documentId = col(episodeMeta, 'documentId')
+  const publishedAt = col(episodeMeta, 'publishedAt')
+  const updatedAt = col(episodeMeta, 'updatedAt')
+  const showId = col(showMeta, 'id')
+  const showDocumentIdCol = col(showMeta, 'documentId')
+  const linkEpisode = quote(tables.showEpisodeCol, 'show episode column')
+  const linkShow = quote(tables.showCol, 'show column')
+  const knex = strapi.db.connection
+  const sql = `
+    SELECT e.${documentId} AS documentId
+    FROM ${episodes} e
+    INNER JOIN (
+      SELECT ${documentId} AS document_id, MAX(${episodeId}) AS id
+      FROM ${episodes}
+      GROUP BY ${documentId}
+      HAVING SUM(${publishedAt} IS NOT NULL) = 0
+    ) draft ON draft.id = e.${episodeId}
+    INNER JOIN ${link} sl ON sl.${linkEpisode} = e.${episodeId}
+    INNER JOIN ${shows} sh ON sh.${showId} = sl.${linkShow}
+    WHERE sh.${showDocumentIdCol} = ?
+    ORDER BY e.${updatedAt} DESC
+    LIMIT ${safeLimit}
+  `
+  const result = await knex.raw(sql, [showDocumentId])
+  const rows = Array.isArray(result?.[0]) ? result[0] : result
+  return (rows || [])
+    .map((row: { documentId?: string }) => String(row.documentId || '').trim())
+    .filter(Boolean)
+}
+
+async function listTrueDraftEpisodesForPublish(
+  strapi: any,
+  options: { limit: number; requireLiveShow: boolean },
+): Promise<Array<{ documentId: string; showDocumentId: string | null }>> {
+  const episodeMeta = strapi.db.metadata.get('api::show-episode.show-episode') as {
+    tableName?: string
+    attributes?: Record<string, { columnName?: string }>
+  }
+  const showMeta = strapi.db.metadata.get('api::show.show') as {
+    tableName?: string
+    attributes?: Record<string, { columnName?: string }>
+  }
+  const tables = episodeSqlTables(strapi)
+  const quote = (value: string | undefined, label: string) => {
+    if (!value || !/^[A-Za-z0-9_]+$/.test(value)) {
+      throw new Error(`Missing SQL identifier for ${label}`)
+    }
+    return `\`${value}\``
+  }
+  const col = (
+    meta: { attributes?: Record<string, { columnName?: string }> } | undefined,
+    attribute: string,
+  ) => quote(meta?.attributes?.[attribute]?.columnName, attribute)
+  if (!episodeMeta?.tableName || !showMeta?.tableName || !tables) return []
+
+  const safeLimit = Math.max(1, Math.min(500_000, Math.floor(options.limit) || 1))
+  const episodes = quote(episodeMeta.tableName, 'episodes')
+  const shows = quote(showMeta.tableName, 'shows')
+  const link = quote(tables.showLinkTable, 'show link')
+  const episodeId = col(episodeMeta, 'id')
+  const documentId = col(episodeMeta, 'documentId')
+  const publishedAt = col(episodeMeta, 'publishedAt')
+  const updatedAt = col(episodeMeta, 'updatedAt')
+  const showId = col(showMeta, 'id')
+  const showDocumentIdCol = col(showMeta, 'documentId')
+  const showPublishedAt = col(showMeta, 'publishedAt')
+  const linkEpisode = quote(tables.showEpisodeCol, 'show episode column')
+  const linkShow = quote(tables.showCol, 'show column')
+  const liveFilter = options.requireLiveShow
+    ? `AND EXISTS (
+        SELECT 1 FROM ${shows} live
+        WHERE live.${showDocumentIdCol} = sh.${showDocumentIdCol}
+          AND live.${showPublishedAt} IS NOT NULL
+      )`
+    : ''
+  const knex = strapi.db.connection
+  const sql = `
+    SELECT
+      e.${documentId} AS documentId,
+      sh.${showDocumentIdCol} AS showDocumentId
+    FROM ${episodes} e
+    INNER JOIN (
+      SELECT ${documentId} AS document_id, MAX(${episodeId}) AS id
+      FROM ${episodes}
+      GROUP BY ${documentId}
+      HAVING SUM(${publishedAt} IS NOT NULL) = 0
+    ) draft ON draft.id = e.${episodeId}
+    LEFT JOIN ${link} sl ON sl.${linkEpisode} = e.${episodeId}
+    LEFT JOIN ${shows} sh ON sh.${showId} = sl.${linkShow}
+    WHERE 1=1
+    ${liveFilter}
+    ORDER BY e.${updatedAt} DESC
+    LIMIT ${safeLimit}
+  `
+  const result = await knex.raw(sql)
+  const rows = Array.isArray(result?.[0]) ? result[0] : result
+  return (rows || [])
+    .map(
+      (row: { documentId?: string; showDocumentId?: string | null }) => ({
+        documentId: String(row.documentId || '').trim(),
+        showDocumentId: row.showDocumentId ? String(row.showDocumentId) : null,
+      }),
+    )
+    .filter((row) => row.documentId)
+}
+
 async function publishDraftEpisodesForShow(
   strapi: any,
   showDocumentId: string,
   options?: { max?: number; dryRun?: boolean; requireLiveShow?: boolean },
 ): Promise<number> {
   const requireLiveShow = options?.requireLiveShow !== false
-  if (requireLiveShow && !(await isShowLiveOnSite(strapi, showDocumentId))) return 0
+  const showLive = await isShowLiveOnSite(strapi, showDocumentId)
+  if (requireLiveShow && !showLive) {
+    // #region agent log
+    fetch('http://127.0.0.1:7942/ingest/62e9c20b-80f7-427e-9c94-2f7fa55442a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'de98c3'},body:JSON.stringify({sessionId:'de98c3',runId:'post-fix',hypothesisId:'F',location:'youtube-sync.ts:publishDraftEpisodesForShow',message:'skipped show not live',data:{showDocumentId,showLive:false},timestamp:Date.now()})}).catch(()=>{});
+    // #endregion
+    return 0
+  }
   const budget = Math.max(0, Math.min(options?.max ?? 500, 10_000))
+  if (!budget) return 0
+
+  const ids = await listTrueDraftEpisodeIdsForShow(strapi, showDocumentId, budget)
+  // #region agent log
+  fetch('http://127.0.0.1:7942/ingest/62e9c20b-80f7-427e-9c94-2f7fa55442a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'de98c3'},body:JSON.stringify({sessionId:'de98c3',runId:'post-fix',hypothesisId:'F-G',location:'youtube-sync.ts:publishDraftEpisodesForShow',message:'true draft ids for show',data:{showDocumentId,showLive,budget,trueDraftCount:ids.length,sample:ids.slice(0,5)},timestamp:Date.now()})}).catch(()=>{});
+  // #endregion
+
   let published = 0
-  while (published < budget) {
-    const take = Math.min(50, budget - published)
-    const drafts = await strapi.documents('api::show-episode.show-episode').findMany({
-      filters: {
-        show: { documentId: showDocumentId },
-        isActive: { $ne: false },
-      },
-      status: 'draft',
-      limit: take,
-    })
-    if (!drafts?.length) break
-    for (const episode of drafts) {
-      if (!episode?.documentId) continue
-      if (options?.dryRun) {
-        published += 1
-        continue
-      }
-      try {
-        await strapi.documents('api::show-episode.show-episode').publish({
-          documentId: episode.documentId,
-        })
-        published += 1
-      } catch (error) {
-        strapi.log.warn(
-          `Could not publish episode ${episode.documentId} for show ${showDocumentId}: ${
-            error instanceof Error ? error.message : 'unknown'
-          }`,
-        )
-      }
+  for (const id of ids) {
+    if (published >= budget) break
+    if (options?.dryRun) {
+      published += 1
+      continue
     }
-    if (drafts.length < take) break
+    try {
+      await strapi.documents('api::show-episode.show-episode').publish({
+        documentId: id,
+      })
+      published += 1
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'unknown'
+      strapi.log.warn(
+        `Could not publish episode ${id} for show ${showDocumentId}: ${message}`,
+      )
+    }
   }
   if (published > 0) {
     strapi.log.info(`Published ${published} draft episode(s) for show ${showDocumentId}`)
   }
-  debugSyncLog('H7', 'youtube-sync.ts:publishDraftEpisodesForShow', 'Draft episodes published', {
-    showDocumentId,
-    published,
-    budget,
-  })
   return published
 }
 
@@ -570,6 +715,8 @@ async function createShowEpisode(
     select: ['id'],
   })
   let created: { documentId?: string } | null = null
+  let branch = publishedShow ? 'published-create' : 'show-not-live'
+  let publishError: string | null = null
   if (publishedShow) {
     try {
       created = await strapi.documents('api::show-episode.show-episode').create({
@@ -577,14 +724,15 @@ async function createShowEpisode(
         status: 'published',
       })
     } catch (error) {
+      publishError = error instanceof Error ? error.message : 'unknown'
+      branch = 'published-create-failed'
       strapi.log.warn(
-        `Published episode create failed for show ${input.showDocumentId}; saving a draft: ${
-          error instanceof Error ? error.message : 'unknown'
-        }`,
+        `Published episode create failed for show ${input.showDocumentId}; saving a draft: ${publishError}`,
       )
     }
   }
   if (!created?.documentId) {
+    if (branch === 'published-create') branch = 'published-create-empty'
     created = await strapi.documents('api::show-episode.show-episode').create({
       data,
       status: 'draft',
@@ -816,10 +964,6 @@ async function assignMissingEpisodeNumbers(
     strapi.log.warn(
       `Skipping episode numbering for show ${showDocumentId}; ${episodeIds.length} rows still look duplicated`,
     )
-    debugSyncLog('H5', 'youtube-sync.ts:assignMissingEpisodeNumbers', 'Skipped numbering oversized catalogue', {
-      showDocumentId,
-      episodeRows: episodeIds.length,
-    })
     return 0
   }
 
@@ -1606,12 +1750,106 @@ export default ({ strapi }) => ({
         removed += count
       }
     }
-    debugSyncLog('H6', 'youtube-sync.ts:collapseAllDuplicateEpisodes', 'Repair run finished', {
-      removed,
-      showsTouched: perShow.length,
-      budget,
-    })
     return { removed, showsTouched: perShow.length, perShow }
+  },
+
+  /**
+   * Unpublished show episodes (no published version), newest first, plus the total.
+   * Draft copies of already-published episodes are excluded.
+   */
+  async listDraftEpisodes(options?: { limit?: number }) {
+    const limit = Math.min(20, Math.max(1, Math.floor(Number(options?.limit) || 8)))
+    const episodeMeta = strapi.db.metadata.get('api::show-episode.show-episode') as {
+      tableName?: string
+      attributes?: Record<string, { columnName?: string }>
+    }
+    const showMeta = strapi.db.metadata.get('api::show.show') as {
+      tableName?: string
+      attributes?: Record<string, { columnName?: string }>
+    }
+    const tables = episodeSqlTables(strapi)
+    const quote = (value: string | undefined, label: string) => {
+      if (!value || !/^[A-Za-z0-9_]+$/.test(value)) {
+        throw new Error(`Missing SQL identifier for ${label}`)
+      }
+      return `\`${value}\``
+    }
+    const col = (
+      meta: { attributes?: Record<string, { columnName?: string }> } | undefined,
+      attribute: string,
+    ) => quote(meta?.attributes?.[attribute]?.columnName, attribute)
+
+    if (!episodeMeta?.tableName || !showMeta?.tableName || !tables) {
+      return { total: 0, episodes: [] as DraftEpisodePreview[] }
+    }
+
+    const episodes = quote(episodeMeta.tableName, 'episodes')
+    const shows = quote(showMeta.tableName, 'shows')
+    const link = quote(tables.showLinkTable, 'show link')
+    const episodeId = col(episodeMeta, 'id')
+    const documentId = col(episodeMeta, 'documentId')
+    const title = col(episodeMeta, 'title')
+    const episodeNumber = col(episodeMeta, 'episodeNumber')
+    const publishedAt = col(episodeMeta, 'publishedAt')
+    const updatedAt = col(episodeMeta, 'updatedAt')
+    const showId = col(showMeta, 'id')
+    const showDocumentId = col(showMeta, 'documentId')
+    const showTitle = col(showMeta, 'title')
+    const linkEpisode = quote(tables.showEpisodeCol, 'show episode column')
+    const linkShow = quote(tables.showCol, 'show column')
+
+    const knex = strapi.db.connection
+    const countSql = `
+      SELECT COUNT(*) AS total FROM (
+        SELECT ${documentId}
+        FROM ${episodes}
+        GROUP BY ${documentId}
+        HAVING SUM(${publishedAt} IS NOT NULL) = 0
+      ) drafts
+    `
+    const listSql = `
+      SELECT
+        e.${documentId} AS documentId,
+        e.${title} AS title,
+        e.${episodeNumber} AS episodeNumber,
+        sh.${showDocumentId} AS showDocumentId,
+        sh.${showTitle} AS showTitle
+      FROM ${episodes} e
+      INNER JOIN (
+        SELECT ${documentId} AS document_id, MAX(${episodeId}) AS id
+        FROM ${episodes}
+        GROUP BY ${documentId}
+        HAVING SUM(${publishedAt} IS NOT NULL) = 0
+      ) draft ON draft.id = e.${episodeId}
+      LEFT JOIN ${link} sl ON sl.${linkEpisode} = e.${episodeId}
+      LEFT JOIN ${shows} sh ON sh.${showId} = sl.${linkShow}
+      ORDER BY e.${updatedAt} DESC
+      LIMIT ${limit}
+    `
+
+    const countResult = await knex.raw(countSql)
+    const countRows = Array.isArray(countResult?.[0]) ? countResult[0] : countResult
+    const total = Number(countRows?.[0]?.total) || 0
+
+    const listResult = await knex.raw(listSql)
+    const listRows = Array.isArray(listResult?.[0]) ? listResult[0] : listResult
+    const episodesOut: DraftEpisodePreview[] = (listRows || []).map(
+      (row: {
+        documentId?: string
+        title?: string | null
+        episodeNumber?: number | null
+        showDocumentId?: string | null
+        showTitle?: string | null
+      }) => ({
+        documentId: String(row.documentId || ''),
+        title: String(row.title || '').trim() || 'Episode',
+        episodeNumber: row.episodeNumber == null ? null : Number(row.episodeNumber),
+        showDocumentId: row.showDocumentId ? String(row.showDocumentId) : null,
+        showTitle: row.showTitle ? String(row.showTitle) : null,
+      }),
+    ).filter((row: DraftEpisodePreview) => row.documentId)
+
+    return { total, episodes: episodesOut }
   },
 
   /**
@@ -1634,55 +1872,95 @@ export default ({ strapi }) => ({
     const requireLiveShow = options?.requireLiveShow !== false
     const dryRun = Boolean(options?.dryRun)
     let published = 0
-    const perShow: Array<{ showDocumentId: string; published: number }> = []
-    const showPageSize = 50
-    let start = 0
+    const perShowMap = new Map<string, number>()
+    let publishErrors = 0
 
-    while (published < budget) {
-      const shows = await strapi.documents('api::show.show').findMany({
-        status: 'published',
-        limit: showPageSize,
-        start,
-      })
-      if (!shows?.length) break
-
-      for (const show of shows) {
-        if (!show?.documentId || published >= budget) break
-        let showTotal = 0
-        while (published < budget) {
-          const chunk = Math.min(50, budget - published)
-          const count = await publishDraftEpisodesForShow(strapi, show.documentId, {
-            max: chunk,
-            dryRun,
-            requireLiveShow,
-          })
-          if (count <= 0) break
-          showTotal += count
-          published += count
-          if (count < chunk) break
-        }
-        if (showTotal > 0) {
-          perShow.push({ showDocumentId: show.documentId, published: showTotal })
-        }
-      }
-
-      if (shows.length < showPageSize) break
-      start += showPageSize
-    }
-
-    debugSyncLog('H7', 'youtube-sync.ts:publishAllDraftEpisodes', 'Publish run finished', {
-      published,
-      showsTouched: perShow.length,
-      budget,
-      dryRun,
+    // Same true-draft definition as listDraftEpisodes (SQL), optionally limited to live shows.
+    const candidates = await listTrueDraftEpisodesForPublish(strapi, {
+      limit: budget,
       requireLiveShow,
     })
+
+    for (const row of candidates) {
+      if (published >= budget) break
+      if (dryRun) {
+        published += 1
+        if (row.showDocumentId) {
+          perShowMap.set(row.showDocumentId, (perShowMap.get(row.showDocumentId) || 0) + 1)
+        }
+        continue
+      }
+      try {
+        await strapi.documents('api::show-episode.show-episode').publish({
+          documentId: row.documentId,
+        })
+        published += 1
+        if (row.showDocumentId) {
+          perShowMap.set(row.showDocumentId, (perShowMap.get(row.showDocumentId) || 0) + 1)
+        }
+      } catch (error) {
+        publishErrors += 1
+        const message = error instanceof Error ? error.message : 'unknown'
+        strapi.log.warn(`Could not publish episode ${row.documentId}: ${message}`)
+      }
+    }
+
+    const perShow = [...perShowMap.entries()].map(([showDocumentId, count]) => ({
+      showDocumentId,
+      published: count,
+    }))
+
+    const debug = {
+      fixVersion: 'sql-true-drafts-v1',
+      budget,
+      published,
+      candidateCount: candidates.length,
+      showsTouched: perShow.length,
+      publishErrors,
+      sampleCandidates: candidates.slice(0, 5),
+      dryRun,
+      requireLiveShow,
+    }
+
+    // #region agent log
+    fetch('http://127.0.0.1:7942/ingest/62e9c20b-80f7-427e-9c94-2f7fa55442a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'de98c3'},body:JSON.stringify({sessionId:'de98c3',runId:'post-fix',hypothesisId:'F-G-H',location:'youtube-sync.ts:publishAllDraftEpisodes',message:'publishAllDraftEpisodes summary',data:debug,timestamp:Date.now()})}).catch(()=>{});
+    try {
+      const fs = require('fs') as typeof import('fs')
+      const path = require('path') as typeof import('path')
+      const line =
+        JSON.stringify({
+          sessionId: 'de98c3',
+          runId: 'post-fix',
+          hypothesisId: 'F-G-H',
+          location: 'youtube-sync.ts:publishAllDraftEpisodes:fs',
+          message: 'publishAllDraftEpisodes summary',
+          data: debug,
+          timestamp: Date.now(),
+        }) + '\n'
+      for (const file of [
+        path.resolve(process.cwd(), '.cursor', 'debug-de98c3.log'),
+        path.resolve(process.cwd(), '..', '.cursor', 'debug-de98c3.log'),
+        path.resolve(process.cwd(), 'debug-de98c3.log'),
+      ]) {
+        try {
+          fs.appendFileSync(file, line)
+          break
+        } catch {
+          /* try next */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    // #endregion
+
     return {
       published,
       showsTouched: perShow.length,
       perShow,
-      truncated: published >= budget,
+      truncated: published >= budget || candidates.length >= budget,
       dryRun,
+      debug,
     }
   },
 

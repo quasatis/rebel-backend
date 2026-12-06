@@ -7,6 +7,15 @@ export default {
   routes: [
     {
       method: 'GET',
+      path: '/shows/catalogue',
+      handler: 'show.catalogue',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
+      method: 'GET',
       path: '/shows/:documentId/episodes',
       handler: 'show.episodes',
       config: {

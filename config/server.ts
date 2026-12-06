@@ -8,7 +8,8 @@ export default ({ env }) => ({
     populateRelations: env.bool('WEBHOOKS_POPULATE_RELATIONS', false),
   },
   cron: {
-    enabled: true,
+    // Set CRON_ENABLED=false for one-off jobs (e.g. `strapi transfer`) to avoid lock contention.
+    enabled: env.bool('CRON_ENABLED', true),
     tasks: {
       youtubeSyncScheduled: {
         task: async ({ strapi }) => {

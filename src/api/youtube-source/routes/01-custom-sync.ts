@@ -24,6 +24,15 @@ export default {
       },
     },
     {
+      method: 'GET',
+      path: '/youtube-sources/draft-episodes',
+      handler: 'youtube-source.draftEpisodes',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
       method: 'POST',
       path: '/youtube-sources/publish-live-episodes',
       handler: 'youtube-source.publishLiveEpisodes',

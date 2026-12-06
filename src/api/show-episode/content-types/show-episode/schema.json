@@ -32,5 +32,12 @@
       "target": "api::show.show",
       "inversedBy": "episodes"
     }
-  }
+  },
+  "indexes": [
+    {
+      "name": "show_episodes_published_at_idx",
+      "columns": ["published_at"],
+      "type": null
+    }
+  ]
 }

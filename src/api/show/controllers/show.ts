@@ -3,15 +3,22 @@ import {
   YOUTUBE_QUOTA_USER_MESSAGE,
   isYoutubeQuotaExceededError,
 } from '../../../utils/youtube-quota'
+import { buildShowCatalogue } from '../services/catalogue'
 
 export default factories.createCoreController('api::show.show', ({ strapi }) => ({
+  async catalogue(ctx) {
+    const data = await buildShowCatalogue(strapi)
+    ctx.body = { data }
+  },
+
   async episodes(ctx) {
     const { documentId } = ctx.params
     if (!documentId) {
       return ctx.badRequest('documentId is required')
     }
     const page = Math.max(1, Number(ctx.query.page) || 1)
-    const pageSize = Math.min(50, Math.max(1, Number(ctx.query.pageSize) || 10))
+    const requestedPageSize = Number(ctx.query.pageSize) || 10
+    const pageSize = Math.min(50, Math.max(1, requestedPageSize))
     const filters = { show: { documentId } }
     const [rows, total] = await Promise.all([
       strapi.documents('api::show-episode.show-episode').findMany({

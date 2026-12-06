@@ -32,6 +32,25 @@ export default factories.createCoreController('api::youtube-source.youtube-sourc
     }
   },
 
+  async draftEpisodes(ctx) {
+    const rawLimit = ctx.query?.limit
+    const limit = Math.min(
+      20,
+      Math.max(1, Number(Array.isArray(rawLimit) ? rawLimit[0] : rawLimit) || 8),
+    )
+    try {
+      const result = await strapi
+        .service('api::youtube-source.youtube-sync')
+        .listDraftEpisodes({ limit })
+      ctx.body = { data: result }
+    } catch (error) {
+      strapi.log.error(
+        `Draft episode list failed: ${error instanceof Error ? error.message : 'unknown'}`,
+      )
+      return ctx.internalServerError('Could not load draft episodes')
+    }
+  },
+
   async publishLiveEpisodes(ctx) {
     const maxPublish = Math.min(
       500_000,
@@ -42,7 +61,14 @@ export default factories.createCoreController('api::youtube-source.youtube-sourc
       const result = await strapi
         .service('api::youtube-source.youtube-sync')
         .publishAllDraftEpisodes({ maxPublish, dryRun, requireLiveShow: true })
-      ctx.body = { data: result }
+      ctx.body = {
+        data: {
+          ...result,
+          // #region agent log
+          fixVersion: 'sql-true-drafts-v1',
+          // #endregion
+        },
+      }
     } catch (error) {
       strapi.log.error(
         `Publish live episodes failed: ${error instanceof Error ? error.message : 'unknown'}`,
